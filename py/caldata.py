@@ -3,7 +3,6 @@ import numpy as np
 import re 
 import matplotlib.pyplot as plt
 from scipy.optimize import curve_fit
-import subprocess
 import os
 import pandas as pd
 
@@ -29,19 +28,23 @@ class BiasData:
     15. b_m - magnitude bias used in calculating b_p from b
     """
 
-    def __init__(self, datafolder: str):
+    def __init__(self, datafolder: str, filename: str):
         self.datafolder = datafolder
+        self.filename = filename
         self.data = self.load_biases()
-
+    
     @staticmethod
-    def BGS_DR2_5_30Mpc_v0_3():
-        return BiasData('/mount/sirocco1/imw2293/GROUP_CAT/latsham/data/dr2_wp_2/')
+    def BGS_DR2_5_30Mpc_v0_2():
+        return BiasData('/mount/sirocco1/imw2293/GROUP_CAT/latsham/data/dr2_wp_2/', 'biases_BGS_DR2_5-30Mpc_v0.2.npy')
+    
+    @staticmethod
+    def BGS_DR2_5_30Mpc_v0_4():
+        return BiasData('/mount/sirocco1/imw2293/GROUP_CAT/latsham/data/dr2_wp_2/', 'biases_BGS_DR2_5-30Mpc_v0.4.npy')
 
     def load_biases(self):
-        fn = 'biases_BGS_DR2_5-30Mpc_v0.3.npy'
-        path = os.path.join(self.datafolder, fn)
+        path = os.path.join(self.datafolder, self.filename)
         if not os.path.exists(path):
-            raise FileNotFoundError(f"Bias data file not found: {path}. SCP it from NERSC with this command:\n scp ianw89@saul.nersc.gov:/global/cfs/cdirs/desi/users/ianw89/clustering712/DA2/LSS/loa-v1/LSScats/v1.1/v0.3/export_bias/{fn} /mount/sirocco1/imw2293/GROUP_CAT/latsham/data/dr2_wp_2/")
+            raise FileNotFoundError(f"Bias data file not found: {path}. SCP it from NERSC with this command:\n scp ianw89@saul.nersc.gov:/global/cfs/cdirs/desi/users/ianw89/clustering712/DA2/LSS/loa-v1/LSScats/v1.1/TODO/export_bias/{self.filename} /mount/sirocco1/imw2293/GROUP_CAT/latsham/data/dr2_wp_2/")
 
         loaded = np.load(path)
         return loaded
@@ -49,7 +52,7 @@ class BiasData:
     def write_data_as_txt(self):
         if (self.data is not None):
             df = pd.DataFrame(self.data)
-            txt_path = os.path.join(self.datafolder, 'biases_BGS_DR2_5-30Mpc_v0.3.txt')
+            txt_path = os.path.join(self.datafolder, self.filename.replace('.npy', '.txt'))
             df.to_csv(txt_path, sep=' ', index=False)
         else:
             print("No data available to write.")
