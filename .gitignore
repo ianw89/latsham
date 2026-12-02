@@ -68,4 +68,9 @@ vcpkg_installed/
 Testing/
 .cache/
 
+__pycache__/
+
 data/*
+
+# Contains data that isn't public, kinda
+reference_wp.hpp

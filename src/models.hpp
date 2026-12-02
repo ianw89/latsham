@@ -15,12 +15,19 @@
 #include <filesystem>
 #include <iostream>
 #include "latsham.hpp"
+#include "likelihood.hpp"
+#include "corrfunc_wp.hpp"
+#include "wp_plot.hpp"
 #include <iomanip>
+#include <omp.h>
 
 // This file is already cut to central halos only; no subhalos. That's the 'C' in the name.
 const std::string HALO_CATALOG = "/mount/sirocco1/imw2293/GROUP_CAT/DATA/POPMOCK/smdpl_z0.19717.M1E11.C.MagBin4.h5";
 double constexpr BOX_SIZE = 400.0; // Mpc/h, from the simulation specs
 double constexpr SIM_VOLUME = BOX_SIZE * BOX_SIZE * BOX_SIZE; // (Mpc/h)^3
+
+// Set by the -w command-line flag. When false, mocks are built in memory only and no mock files are written.
+inline bool WRITE_MOCK_FILES = false;
 double constexpr HALO_PHYSICAL_DENSITY_INCREMENT = 1.0 / SIM_VOLUME; 
 // ('index', 'ID', 'upid', 'M200b', 'Mpeak', 'mvir', 'rvir', 'rs', 'vmax', 'x', 'y', 'z', 'vx', 'vy', 'vz', 'Halfmass_Scale', 'Spin', 'c', 'LOGMHALO', 'NOISE')
 
@@ -49,6 +56,7 @@ const std::string GAL_2P_LATENT_MODEL_TEXT_FILE = "/mount/sirocco1/imw2293/GROUP
 const std::string GAL_PCA_7P_M4_MODEL_TEXT_FILE = "/mount/sirocco1/imw2293/GROUP_CAT/SelfCalGroupFinder/py/parameters/bgs_y3/gal_pca_7p_m4_model.txt";
 //const std::string GAL_PCA_7P_M4_Q_MODEL_TEXT_FILE = "/mount/sirocco1/imw2293/GROUP_CAT/SelfCalGroupFinder/py/parameters/bgs_y3/gal_pca_7p_m4_q_model.txt";
 //const std::string GAL_PCA_7P_M4_SF_MODEL_TEXT_FILE = "/mount/sirocco1/imw2293/GROUP_CAT/SelfCalGroupFinder/py/parameters/bgs_y3/gal_pca_7p_m4_sf_model.txt";
+constexpr uint64_t MIN_BIAS_FIT_PAIR_COUNT = 50;
 
 struct Galaxy2P : Transformable {
     double abs_mag_r; // absolute magnitude in the r band, k-corrected to z=0.1, with h=1.0
@@ -284,6 +292,12 @@ public:
     virtual bool match(std::vector<Halo<GalaxyModel>>& halos) = 0;
     virtual bool writeMocks(std::vector<Halo<GalaxyModel>>& halos) = 0;
     virtual void load() = 0;
+    virtual bool supportsLikelihood() const { return false; }
+    virtual LikelihoodResult evaluate(std::vector<Halo<GalaxyModel>>& halos, const std::string&) {
+        LikelihoodResult result;
+        result.error = "This connection model does not implement a C++ likelihood";
+        return result;
+    }
     
     std::unique_ptr<ILatentModel> galaxyModel;
     std::unique_ptr<ILatentModel> haloModel;
@@ -731,6 +745,10 @@ struct BiasInfo {
     double third_property_lower;
     double third_property_upper;
     double third_property_mean;
+
+    // These biases are relative to some reference sample. Always double check that when comparing biases you are using the same reference!
+    // Presently, the biases are relative to the 20 mag-specific biases (v0.5 measurments).
+    // I think for latsham I actually just want relative to a global bias. TODO
     double b; // overall bias
     double b_err_low;
     double b_err_high;
@@ -738,11 +756,22 @@ struct BiasInfo {
     double b_p_err_low;
     double b_p_err_high;
     double b_m; // magnitude bias
+
+    // Pretty print method
+    std::string sample_definition_str() const {
+        std::ostringstream oss;
+        oss << "Mag range [" << magbin_brighter << ", " << magbin_fainter << "], "
+            << "Mag mean " << magbin_mean << ", "
+            << "Quiescent " << quiescent << ", "
+            << "Third property " << third_property_name << " [" << third_property_lower << ", " << third_property_upper << "], "
+            << "Third property mean " << third_property_mean;
+        return oss.str();
+    }
 };
 
 /**
  * This connection model uses:
- * 1) The DR2 v0.3 bias measurements
+ * 1) The DR2 v0.3 3-prop data with the v0.2 5-30 Mpc global reference
  * 2) The galaxy 7-prop PCA model from the 4th mag bin (~ -21 mag)
  * 3) The generic halo 4-prop ICA model
  */
@@ -766,7 +795,7 @@ public:
         }
 
         const std::string data_folder = "/mount/sirocco1/imw2293/GROUP_CAT/latsham/data/dr2_wp_2/";
-        const std::string path = data_folder + "biases_BGS_DR2_5-30Mpc_v0.3.txt";
+        const std::string path = data_folder + "biases_BGS_DR2_5-30Mpc_v0.2.txt";
 
         std::ifstream inputFile(path);
         if (!inputFile.is_open()) {
@@ -793,6 +822,8 @@ public:
                          >> bias.b_p >> bias.b_p_err_low >> bias.b_p_err_high
                          >> bias.b_m) {
             bias.quiescent = quiescent_flag != 0.0;
+            if (bias.third_property_name == "nan" || bias.third_property_name == "NaN")
+                bias.third_property_name.clear();
 
             // Only keep the right magnitude bin for now while we focuson on the ~ -21 mag bin
             if (bias.magbin_brighter >= -21.1 && bias.magbin_fainter <= -20.70)
@@ -843,7 +874,7 @@ public:
         // Perf note: I tried storing a lookup of density values, but somehow it was slower than recomputing it.
         // No gains from parallelizing the match(density) call.
         // The sorts take ~250ms each on howdy
-        // Not much to improve here. Replacing mock writing with direct call to corrfunc from code is most important.
+        // Mock clustering is evaluated in memory by evaluate(); file output is diagnostic-only.
 
         // TODO think about if HALO_PHYSICAL_DENSITY_INCREMENT is still right for the downsampled model...
         double density_increment = NORMALIZE_DENSITY_FUNCTIONS ? 1.0 / halos.size() : HALO_PHYSICAL_DENSITY_INCREMENT;
@@ -986,7 +1017,7 @@ public:
     }    
 
     bool writeMocks(std::vector<Halo<Galaxy7P>>& halos) override {
-        // Write files out in the format that corrfun expects for wp calculation.
+        // Build in memory even when file output is disabled, so empty samples are detected consistently.
         int successes = 0;
         size_t total_bins = this->measured_biases.size();
 
@@ -996,44 +1027,252 @@ public:
         }
 
         #pragma omp parallel for reduction(+:successes)
-        for (size_t i = 0; i < this->measured_biases.size() - 1; ++i) {
-            successes += this->writeMockForBin(halos, i);
+        for (size_t i = 0; i < total_bins; ++i) {
+            std::vector<double> xyz = collectMockPositions(halos, i);
+            bool ok = !xyz.empty();
+            if (WRITE_MOCK_FILES && !writeMockFile(i, xyz))
+                ok = false;
+            successes += ok;
         }
-        
-        LOG_INFO("Successfully wrote %d mocks out of %zu\n", successes, total_bins);
+
+        LOG_INFO("Successfully built %d mocks out of %zu%s\n",
+                 successes, total_bins, WRITE_MOCK_FILES ? " (written to disk)" : "");
         return successes == total_bins; 
+    }
+
+    bool supportsLikelihood() const override { 
+        return true; 
+    }
+
+    LikelihoodResult evaluate(std::vector<Halo<Galaxy7P>>& halos, const std::string& rp_binfile) override {
+        LikelihoodResult result;
+        result.sample_count = this->measured_biases.size();
+        if (result.sample_count == 0) {
+            result.error = "No bias measurements loaded";
+            return result;
+        }
+
+        const std::vector<double> ref_wp_values(
+            std::begin(reference_wp::WP), std::end(reference_wp::WP)
+        );
+        const std::vector<double> ref_covariance(
+            std::begin(reference_wp::COV), std::end(reference_wp::COV)
+        );
+        const int nthreads = std::max(1, omp_get_max_threads());
+        double chi2 = 0.0;
+
+        // For each subsample, collect mock positions, compute wp, get bias.
+        for (size_t bin = 0; bin < result.sample_count; ++bin) {
+            const BiasInfo& info = this->measured_biases[bin];
+            const std::vector<double> xyz = collectMockPositions(halos, bin);
+            if (xyz.empty()) {
+                // In this case treat it as if the sample had a very poor fit (high chi2) rather than failing outright.
+                auto warnstr = "Bias sample " + std::to_string(bin) + " contains no galaxies. Sample definition is:\n" + info.sample_definition_str() + "\n";
+                LOG_WARN("%s", warnstr.c_str());
+                chi2 += 100; // TODO tune this or do something else
+            }
+            if (WRITE_MOCK_FILES && !writeMockFile(bin, xyz)) {
+                result.error = "Failed to write bias sample " + std::to_string(bin);
+                return result;
+            }
+
+            std::vector<uint64_t> mock_npairs;
+            const auto wp_mock = compute_wp(
+                xyz, rp_binfile, BOX_SIZE, reference_wp::PI_MAX, nthreads, &mock_npairs
+            );
+            if (wp_mock.size() != reference_wp::N_RP_BINS) {
+                result.error = "Corrfunc failed for bias sample " + std::to_string(bin);
+                return result;
+            }
+            const std::vector<double> mock_wp_error = wp_pair_count_errors(
+                wp_mock, mock_npairs, reference_wp::PI_MAX
+            );
+            if (mock_wp_error.size() != reference_wp::N_RP_BINS) {
+                result.error = "Cannot estimate Poisson wp error for bias sample "
+                    + std::to_string(bin) + "; invalid Corrfunc pair-count result";
+                return result;
+            }
+            const BiasFitInput fit_input = select_bias_fit_bins(
+                ref_wp_values,
+                ref_covariance,
+                wp_mock,
+                mock_wp_error,
+                mock_npairs,
+                MIN_BIAS_FIT_PAIR_COUNT
+            );
+            if (!fit_input.success) {
+                const std::string plot_path =
+                    "/mount/sirocco1/imw2293/GROUP_CAT/OUTPUT/LATSHAM/wp_bias_failure_sample_"
+                    + std::to_string(bin) + ".svg";
+                const double no_fit = std::numeric_limits<double>::quiet_NaN();
+                const bool plot_saved = write_wp_comparison_svg(
+                    plot_path,
+                    std::vector<double>(
+                        std::begin(reference_wp::RP), std::end(reference_wp::RP)
+                    ),
+                    ref_wp_values,
+                    ref_covariance,
+                    wp_mock,
+                    no_fit,
+                    no_fit,
+                    mock_wp_error,
+                    mock_npairs,
+                    MIN_BIAS_FIT_PAIR_COUNT,
+                    bin
+                );
+                if (plot_saved) {
+                    LOG_ERROR("Saved failed bias-fit diagnostic plot to %s\n", plot_path.c_str());
+                } else {
+                    LOG_ERROR("Failed to save bias-fit diagnostic plot to %s\n", plot_path.c_str());
+                }
+                result.error = "Bias fit failed for sample " + std::to_string(bin)
+                    + ": " + fit_input.error
+                    + (plot_saved ? "; diagnostic plot=" + plot_path
+                                  : "; diagnostic plot could not be written");
+                return result;
+            }
+            LOG_VERBOSE(
+                "Likelihood sample %zu: using %zu/%zu wp bins with at least %llu pairs\n",
+                bin,
+                fit_input.original_indices.size(),
+                ref_wp_values.size(),
+                static_cast<unsigned long long>(MIN_BIAS_FIT_PAIR_COUNT)
+            );
+
+            const BiasFitResult fit = fit_mock_bias(
+                fit_input.reference_wp,
+                fit_input.reference_covariance,
+                fit_input.mock_wp,
+                fit_input.mock_wp_error
+            );
+            if (!fit.success) {
+                const std::string plot_path =
+                    "/mount/sirocco1/imw2293/GROUP_CAT/OUTPUT/LATSHAM/wp_bias_failure_sample_"
+                    + std::to_string(bin) + ".svg";
+                const double no_fit = std::numeric_limits<double>::quiet_NaN();
+                const bool plot_saved = write_wp_comparison_svg(
+                    plot_path,
+                    std::vector<double>(
+                        std::begin(reference_wp::RP), std::end(reference_wp::RP)
+                    ),
+                    ref_wp_values,
+                    ref_covariance,
+                    wp_mock,
+                    no_fit,
+                    no_fit,
+                    mock_wp_error,
+                    mock_npairs,
+                    MIN_BIAS_FIT_PAIR_COUNT,
+                    bin
+                );
+                if (plot_saved) {
+                    LOG_ERROR("Saved failed bias-fit diagnostic plot to %s\n", plot_path.c_str());
+                } else {
+                    LOG_ERROR("Failed to save bias-fit diagnostic plot to %s\n", plot_path.c_str());
+                }
+                result.error = "Bias fit failed for sample " + std::to_string(bin)
+                    + ": " + fit.error
+                    + "; retained original bins="
+                    + [&fit_input]() {
+                        std::ostringstream indices;
+                        indices << "[";
+                        for (size_t i = 0; i < fit_input.original_indices.size(); ++i) {
+                            if (i != 0)
+                                indices << ", ";
+                            indices << fit_input.original_indices[i];
+                        }
+                        indices << "]";
+                        return indices.str();
+                    }()
+                    + (plot_saved ? "; diagnostic plot=" + plot_path
+                                  : "; diagnostic plot could not be written");
+                return result;
+            }
+            if (std::isfinite(fit.reduced_fit_chi2) && fit.reduced_fit_chi2 > 2.0) {
+                LOG_WARN(
+                    "WARNING: Bias fit for sample %zu has a poor wp shape (reduced chi2=%.3f)\n",
+                    bin, fit.reduced_fit_chi2
+                );
+                const std::string plot_path =
+                    "/mount/sirocco1/imw2293/GROUP_CAT/OUTPUT/LATSHAM/wp_bias_warning_sample_"
+                    + std::to_string(bin) + ".svg";
+                if (write_wp_comparison_svg(
+                        plot_path,
+                        std::vector<double>(
+                            std::begin(reference_wp::RP), std::end(reference_wp::RP)
+                        ),
+                        ref_wp_values,
+                        ref_covariance,
+                        wp_mock,
+                        fit.bias * fit.bias,
+                        fit.reduced_fit_chi2,
+                        mock_wp_error,
+                        mock_npairs,
+                        MIN_BIAS_FIT_PAIR_COUNT,
+                        bin
+                    )) {
+                    LOG_WARN("Saved wp bias-fit diagnostic plot to %s\n", plot_path.c_str());
+                } else {
+                    LOG_ERROR("Failed to save wp bias-fit diagnostic plot to %s\n", plot_path.c_str());
+                }
+            }
+
+            const double sample_chi2 = bias_chi2(fit.bias, info.b, info.b_err_low, info.b_err_high, fit.error_low, fit.error_high);
+
+            if (!std::isfinite(sample_chi2)) {
+                result.error = "Non-finite chi-square for bias sample " + std::to_string(bin);
+                return result;
+            }
+            chi2 += sample_chi2;
+            LOG_VERBOSE(
+                "Likelihood sample %zu: b_mock=%.5f, b_data=%.5f, chi2=%.5f\n",
+                bin, fit.bias, info.b, sample_chi2
+            );
+        }
+
+        if (!std::isfinite(chi2)) {
+            result.error = "Total chi-square is not finite";
+            return result;
+        }
+        result.success = true;
+        result.chi2 = chi2;
+        result.lnlike = -0.5 * chi2;
+        return result;
     }
 
 private:
     bool loaded = false;
     std::vector<BiasInfo> measured_biases;
 
-    bool writeMockForBin(std::vector<Halo<Galaxy7P>>& halos, size_t bin) {
-        int count = 0;
-        BiasInfo &info = this->measured_biases[bin];
+    // Returns true if the galaxy (central) of this halo fits the criteria defined by the bias bin.
+    bool inBin(const Halo<Galaxy7P>& h, const BiasInfo& info) const {
+        if (h.galaxy.abs_mag_r < info.magbin_brighter || h.galaxy.abs_mag_r > info.magbin_fainter)
+            return false;
 
-        std::ostringstream oss;
-        oss << "/mount/sirocco1/imw2293/GROUP_CAT/OUTPUT/LATSHAM/mock_" << bin;
-        std::ofstream outputFile(oss.str());
+        if (info.quiescent != h.galaxy.isQuiescent())
+            return false;
 
-        // Write the halos whose galaxy (central) fits the criteria defined by this bias bin.
-        for (const Halo<Galaxy7P> &h : halos) {
-            if (h.galaxy.abs_mag_r < info.magbin_brighter || h.galaxy.abs_mag_r > info.magbin_fainter)
-                continue;
-
-            if (info.quiescent != h.galaxy.isQuiescent())
-                continue;
-
-            // If it has a third property, check that it is within the range for this bin
-            if (!info.third_property_name.empty()) {
-                double prop_value = h.galaxy.getPropertyByName(info.third_property_name);
-                if (prop_value < info.third_property_lower || prop_value > info.third_property_upper)
-                    continue;
-            }
-
-            ++count;
-            outputFile << std::setprecision(8) << h.x << " " << h.y << " " << h.z << "\n";
+        // If it has a third property, check that it is within the range for this bin
+        if (!info.third_property_name.empty()) {
+            double prop_value = h.galaxy.getPropertyByName(info.third_property_name);
+            if (prop_value < info.third_property_lower || prop_value > info.third_property_upper)
+                return false;
         }
+        return true;
+    }
+
+    // Interleaved x, y, z positions of the galaxies in this bias bin, built in memory.
+    std::vector<double> collectMockPositions(const std::vector<Halo<Galaxy7P>>& halos, size_t bin) const {
+        const BiasInfo &info = this->measured_biases[bin];
+        std::vector<double> xyz;
+        for (const Halo<Galaxy7P> &h : halos) {
+            if (!inBin(h, info))
+                continue;
+            xyz.push_back(h.x);
+            xyz.push_back(h.y);
+            xyz.push_back(h.z);
+        }
+        const size_t count = xyz.size() / 3;
 
         // TODO check if the mag mean of the sample we just wrote is close to the measured mean for this bin, and log a warning if not.
         // think about this more
@@ -1042,7 +1281,22 @@ private:
 
 
 
-        LOG_VERBOSE("Mock building: wrote %d galaxies for sample %zu: mag=[%.3f, %.3f], Q=%d, prop=%s [%.3f, %.3f]\n", count, bin, info.magbin_brighter, info.magbin_fainter, info.quiescent, info.third_property_name.c_str(), info.third_property_lower, info.third_property_upper);
-        return count > 0;
+        LOG_VERBOSE("Mock building: collected %zu galaxies for sample %zu: mag=[%.3f, %.3f], Q=%d, prop=%s [%.3f, %.3f]\n", count, bin, info.magbin_brighter, info.magbin_fainter, info.quiescent, info.third_property_name.c_str(), info.third_property_lower, info.third_property_upper);
+        return xyz;
+    }
+
+    // Writes interleaved x, y, z positions to OUTPUT/LATSHAM/mock_<bin>.
+    bool writeMockFile(size_t bin, const std::vector<double>& xyz) const {
+        std::ostringstream oss;
+        oss << "/mount/sirocco1/imw2293/GROUP_CAT/OUTPUT/LATSHAM/mock_" << bin;
+        std::ofstream outputFile(oss.str());
+        if (!outputFile) {
+            LOG_ERROR("Failed to open mock file for writing: %s\n", oss.str().c_str());
+            return false;
+        }
+        outputFile << std::setprecision(8);
+        for (size_t i = 0; i < xyz.size(); i += 3)
+            outputFile << xyz[i] << " " << xyz[i + 1] << " " << xyz[i + 2] << "\n";
+        return true;
     }
 };

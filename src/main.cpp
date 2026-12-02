@@ -18,20 +18,11 @@
 #include <hdf5.h>
 #include <random>
 #include <type_traits>
+#include <optional>
 #include "latsham.hpp"
 #include "models.hpp"
-
-// Message passing protocol via a pipe to python wrapper
-#define MSG_REQUEST 0
-#define MSG_FSAT 1
-#define MSG_LHMR 2
-#define MSG_LSAT 3
-#define MSG_HOD 4
-#define MSG_HODFIT 5
-#define MSG_COMPLETED 6
-#define MSG_ABORTED 7
-#define TYPE_FLOAT 0
-#define TYPE_DOUBLE 1
+#include "corrfunc_wp.hpp"
+#include "pipe_protocol.hpp"
 
 static FILE* MSG_PIPE = nullptr;
 static std::vector<double> model_params;
@@ -132,6 +123,7 @@ static char args_doc[] = "";
 static struct argp_option options[] = {
     {"model",        'm', "MODEL PARAMETERS",                   0,  "Specify the connection model (2P2P, 2P4P, 7P4P) and parameters to use in a comma-separated list", 1},
     {"pipe",         'P', "PIPEID",                             0,  "Specify a pipe ID communication with emcee manager", 1},
+    {"write",        'w', 0,                                    0,  "Write mock files to OUTPUT/LATSHAM (off by default)", 1},
     { 0 }
 };
 
@@ -170,6 +162,9 @@ static error_t parse_opt (int key, char *arg, struct argp_state *state) {
             if (!MSG_PIPE) 
                 perror("fdopen");
             break;   
+        case 'w':
+            WRITE_MOCK_FILES = true;
+            break;
         default:
             return ARGP_ERR_UNKNOWN;
     }
@@ -177,18 +172,17 @@ static error_t parse_opt (int key, char *arg, struct argp_state *state) {
 }
 static struct argp argp = { options, parse_opt, args_doc, doc };
 
-void send_completed_msg(bool success) {
-    if (MSG_PIPE != NULL) {
-      //LOG_INFO("Group finding completed, sending message and awaiting next request...\n");
-      uint8_t resp_msg_type = success ? MSG_COMPLETED : MSG_ABORTED;
-      uint8_t resp_data_type = TYPE_FLOAT;
-      uint32_t resp_count = 0;
+bool send_result_msg(const LikelihoodResult& result) {
+    if (MSG_PIPE == NULL)
+        return false;
 
-      fwrite(&resp_msg_type, 1, 1, MSG_PIPE);
-      fwrite(&resp_data_type, 1, 1, MSG_PIPE);
-      fwrite(&resp_count, sizeof(uint32_t), 1, MSG_PIPE);
-      fflush(MSG_PIPE);
+    const auto bytes = encode_result_message(result);
+    if (fwrite(bytes.data(), 1, bytes.size(), MSG_PIPE) != bytes.size()
+        || fflush(MSG_PIPE) != 0) {
+        LOG_ERROR("Failed to write likelihood response to pipe\n");
+        return false;
     }
+    return true;
 }
 
 template<typename T>
@@ -205,19 +199,16 @@ void writeFullMock(std::vector<Halo<T>>& halos) {
 }
 
 
-std::vector<double> await_request() {
+std::optional<std::vector<double>> await_request() {
   uint8_t msg_type, data_type;
   uint32_t count;
   std::vector<double> params;
 
   // Read header: 1 byte msg_type, 1 byte data_type, 4 bytes count (little-endian)
-  // TODO end gracefully when stdin is closed
-  //if (feof(stdin)) {
-  //  LOG_INFO("End of input stream reached, exiting...\n");
-  //  return false; // No more requests
-  //}
   uint8_t header[6];
   size_t n = fread(header, 1, 6, stdin);
+  if (n == 0 && feof(stdin))
+    return std::nullopt;
   if (n != 6) {
     LOG_ERROR("Failed to read MSG_REQUEST header (got %zu bytes)\n", n);
     throw std::runtime_error("Failed to read MSG_REQUEST header");
@@ -273,45 +264,73 @@ int run_pipeline(const std::vector<double>& model_params) {
         model->haloModel->forward_transform(h);
     }
 
-    // Do abundance matching
-    timer.begin();
-    model->match(halos);
-    timer.endAndLog("Time for initial abundance matching");
+    // Corrfunc reads the rp bins from file once per run
+    const std::string rp_binfile = "/mount/sirocco1/imw2293/GROUP_CAT/OUTPUT/LATSHAM/rpbins.txt";
+    if (!write_rp_binfile(rp_binfile))
+        throw std::runtime_error("Failed to write rp binfile");
 
-    // Write mocks on subpopulations
-    timer.begin();
-    model->writeMocks(halos);
-    timer.endAndLog("Time to write initial mocks");
-
-    // If we have a pipe for MCMC, listen for next parameter set
-    std::vector<double> params;
-    timer.begin();
     while (MSG_PIPE != NULL) {
-        bool success = true;
-
+        std::optional<std::vector<double>> params;
+        timer.begin();
         try {
             params = await_request();
-            model->setParamsFromList(params);
-            timer.endAndLog("Time to get new parameters from pipe");
         } catch (const std::exception& e) {
             LOG_ERROR("Error while awaiting request: %s\n", e.what());
-            exit(1);
+            return 1;
+        }
+        if (!params.has_value()) {
+            LOG_INFO("Parameter input closed, exiting.\n");
+            return 0;
+        }
+        timer.endAndLog("Time to get new parameters from pipe");
+
+        LikelihoodResult result;
+        try {
+            model->setParamsFromList(*params);
+
+            timer.begin();
+            const bool matched = model->match(halos);
+            timer.endAndLog("Time to match with new parameters");
+            if (!matched)
+                throw std::runtime_error("Model matching failed");
+
+            if (!model->supportsLikelihood())
+                throw std::runtime_error("This model does not implement a C++ likelihood");
+
+            timer.begin();
+            result = model->evaluate(halos, rp_binfile);
+            timer.endAndLog("Time to evaluate likelihood");
+        } catch (const std::exception& e) {
+            result.success = false;
+            result.error = e.what();
         }
 
-        timer.begin();
-        success &= model->match(halos);
-        timer.endAndLog("Time to match with new parameters");
-
-        timer.begin();
-        success &= model->writeMocks(halos);
-        timer.endAndLog("Time to write mocks with new parameters");
-
-        timer.begin();
-        send_completed_msg(success);
+        if (!result.success)
+            LOG_ERROR("Latsham likelihood evaluation failed: %s\n", result.error.c_str());
+        if (!send_result_msg(result))
+            return 1;
     }
 
-    // Write the full mock 
-    writeFullMock(halos);
+    timer.begin();
+    if (!model->match(halos))
+        throw std::runtime_error("Model matching failed");
+    timer.endAndLog("Time for abundance matching");
+
+    if (model->supportsLikelihood()) {
+        timer.begin();
+        const LikelihoodResult result = model->evaluate(halos, rp_binfile);
+        timer.endAndLog("Time to evaluate likelihood");
+        if (!result.success)
+            throw std::runtime_error("Likelihood evaluation failed: " + result.error);
+        LOG_INFO(
+            "Likelihood result: lnlike=%.8f, chi2=%.8f, samples=%zu\n",
+            result.lnlike, result.chi2, result.sample_count
+        );
+    } else if (!model->writeMocks(halos)) {
+        throw std::runtime_error("Failed to build model mocks");
+    }
+
+    //writeFullMock(halos);
 
     LOG_INFO("Latsham finished successfully, exiting.\n");
     return 0;
@@ -319,6 +338,7 @@ int run_pipeline(const std::vector<double>& model_params) {
 
 
 int main(int argc, char** argv) {
+    gsl_set_error_handler_off();
     LOG_INFO("Welcome to Latent-SHAM\n");
     argp_parse (&argp, argc, argv, 0, 0, nullptr);
 
